@@ -1,0 +1,11 @@
+# hasil bangunan dan data pemakaian
+*.exe
+*.mlu
+*.bak*
+*.lrc
+installer/output/
+otomatis/cache/
+otomatis/font/
+pengaturan.json
+log.txt
+*rahasia*
