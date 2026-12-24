@@ -18,7 +18,7 @@ $StartLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Mini Lirik.lnk'
 $ExePath  = Join-Path $Root 'MiniLirik.exe'
 $IcoPath  = Join-Path $Root 'mini-lirik.ico'
 # versi aplikasi (diubah oleh installer\buat-update.ps1) dan link file update bawaan
-$AppVersion = '1.6.1'
+$AppVersion = '1.6.2'
 # edisi: 'pribadi' atau 'umum'. Edisi umum dibuat oleh installer\buat-edisi-umum.ps1 dan mengambil
 # versi baru dari GitHub ($UpdGit); lirik di kedua edisi diambil dari folder Drive ($UpdUrlDefault).
 $Edisi = 'umum'
@@ -183,6 +183,27 @@ public static class AmVol {
     foreach (var m in meters) { float v; try { if (m.GetPeakValue(out v) == 0) { ok = true; if (v > best) best = v; } } catch {} }
     if (!ok) { meters = null; return -1; }
     return best;
+  }
+}
+// permintaan web di latar, supaya beberapa sumber lirik bisa ditanya bersamaan. Hasil: { isi, galat }; galat "404" = memang tidak ada
+public static class MlNet {
+  public static System.Threading.Tasks.Task<string[]> Go(string url, string body, string ctype, string ua, int ms) {
+    return System.Threading.Tasks.Task.Factory.StartNew<string[]>(delegate { return Get(url, body, ctype, ua, ms); }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
+  }
+  static string[] Get(string url, string body, string ctype, string ua, int ms) {
+    try {
+      var q = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+      q.UserAgent = ua; q.Timeout = ms; q.ReadWriteTimeout = ms; q.ServicePoint.ConnectionLimit = 8;
+      if (!string.IsNullOrEmpty(body)) {
+        q.Method = "POST"; q.ContentType = ctype; var b = Encoding.UTF8.GetBytes(body); q.ContentLength = b.Length;
+        using (var o = q.GetRequestStream()) o.Write(b, 0, b.Length);
+      }
+      using (var a = q.GetResponse()) using (var t = new System.IO.StreamReader(a.GetResponseStream(), Encoding.UTF8)) return new string[] { t.ReadToEnd(), "" };
+    } catch (System.Net.WebException e) {
+      var h = e.Response as System.Net.HttpWebResponse; string c = "x";
+      if (h != null) { c = ((int)h.StatusCode).ToString(); h.Close(); }
+      return new string[] { null, c };
+    } catch { return new string[] { null, "x" }; }
   }
 }
 "@
@@ -373,26 +394,24 @@ function Get-AM {
 
 # ---------- pekerja latar: lirik (lrclib.net) & sampul (iTunes) ----------
 $Worker = {
-  param($mode, $title, $artist, $album, $dur, $fresh, $CacheDir, $ArtDir, $pref)
+  param($mode, $title, $artist, $album, $dur, $fresh, $CacheDir, $ArtDir, $pref, $inAeri)
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $md5 = New-Object Security.Cryptography.MD5CryptoServiceProvider
   function HashText($s) { [BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$s".ToLowerInvariant()))).Replace('-', '') }
-  function Web-Get($u, [int]$ms = 15000) {
-    # batas waktu supaya layanan yang lambat tidak menahan lirik terlalu lama
-    try {
-      $rq = [Net.HttpWebRequest]::Create($u)
-      $rq.UserAgent = 'MiniLirik/1.0'; $rq.Timeout = $ms; $rq.ReadWriteTimeout = $ms
-      $rs = $rq.GetResponse()
-      try { (New-Object IO.StreamReader($rs.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() } finally { $rs.Close() }
-    } catch { $null }
+  # Permintaan yang sudah pasti (atau sangat mungkin) dipakai dimulai lebih dulu dengan Pre / Pre-Post; Web-Get dan
+  # Web-PostJson lalu tinggal mengambil hasilnya. Alamat yang sama hanya diminta sekali. $net.bad = ada layanan yang gagal dihubungi.
+  $pre = @{}; $net = @{ bad = $false }
+  function Pre($u, [int]$ms = 15000) { if (-not $pre.ContainsKey("$u")) { $pre["$u"] = [MlNet]::Go("$u", $null, $null, 'MiniLirik/1.0', $ms) } }
+  function Pre-Post($u, $body, $ctype, $ua, [int]$ms) { $k = "$u`n$body"; if (-not $pre.ContainsKey($k)) { $pre[$k] = [MlNet]::Go("$u", "$body", $ctype, $ua, $ms) } }
+  function Pre-Take($k) {
+    $r = $pre[$k].Result
+    if ($r[1] -and $r[1] -ne '404') { $net.bad = $true }
+    if ($null -eq $r[0]) { return $null }
+    $r[0]
   }
-  function Web-PostJson($u, $body, [int]$ms = 15000) {
-    try {
-      $rq = [Net.HttpWebRequest]::Create($u); $rq.Method = 'POST'; $rq.ContentType = 'application/json; charset=UTF-8'; $rq.UserAgent = 'Mozilla/5.0 MiniLirik/1.0'; $rq.Timeout = $ms; $rq.ReadWriteTimeout = $ms
-      $bb = [Text.Encoding]::UTF8.GetBytes($body); $rq.ContentLength = $bb.Length; $st = $rq.GetRequestStream(); $st.Write($bb, 0, $bb.Length); $st.Close(); $rs = $rq.GetResponse()
-      try { (New-Object IO.StreamReader($rs.GetResponseStream(), [Text.Encoding]::UTF8)).ReadToEnd() } finally { $rs.Close() }
-    } catch { $null }
-  }
+  # batas waktu supaya layanan yang lambat tidak menahan lirik terlalu lama
+  function Web-Get($u, [int]$ms = 15000) { Pre $u $ms; Pre-Take "$u" }
+  function Web-PostJson($u, $body, [int]$ms = 15000) { Pre-Post $u $body 'application/json; charset=UTF-8' 'Mozilla/5.0 MiniLirik/1.0' $ms; Pre-Take "$u`n$body" }
   function Ytm-OwnLyrics($id) {
     if (-not $id) { return '' }
     $ver = '1.20261201.01.00'
@@ -563,7 +582,7 @@ $Worker = {
       if (-not $okA) { continue }
       $df = $(if ($dur -gt 0 -and $len -gt 0) { $dur - $len } else { 0 })
       if ($df -lt -5 -or $df -gt $(if ($browser) { 30 } else { 5 })) { continue }
-      if ([Math]::Abs($df) -lt $bs) { $best = $id; $bs = [Math]::Abs($df) }
+      if ([Math]::Abs($df) -lt $bs) { $best = $id; $bs = [Math]::Abs($df); $lib.len = $len }
     }
     $best
   }
@@ -600,12 +619,27 @@ $Worker = {
   # dicocokkan dengan LRCLIB yang judul dan artisnya sama. Dibuang hanya kalau tidak mirip satu pun, hurufnya
   # sejenis (bukan romanisasi), dan ada sumber lain yang cocok atau sedikitnya dua pembanding.
   $lib = @{ all = @() }
+  function Url-Ref { 'https://lrclib.net/api/search?track_name=' + (E (Clean $title)) + '&artist_name=' + (E $artist) }
+  function Url-Get { 'https://lrclib.net/api/get?track_name=' + (E $title) + '&artist_name=' + (E $artist) + '&album_name=' + (E $album) + '&duration=' + [int]$dur }
+  function Url-Uni([string]$id) { $u = 'https://unison.betterlyrics.org/lyrics?v=' + (E $id) + '&song=' + (E (Clean $title)) + '&artist=' + (E $artist) + '&duration=' + [int]$dur; if ($album) { $u += '&album=' + (E $album) }; $u }
+  # putaran pertama: semua sumber untuk ID lagu ini, pembanding LRCLIB, dan LRCLIB menurut durasi
+  function Pre-Main([string]$id) {
+    Pre (Url-Ref) 8000; Pre (Url-Get)
+    if ($id) { Pre (Url-Uni $id) 10000 }
+  }
+  # putaran kedua, kalau putaran pertama tidak memberi lirik berwaktu: pencarian LRCLIB yang lebih longgar dan lrc.cx
+  function Pre-More {
+    $g = Web-Get (Url-Get); if ($g -and $g -match '"syncedLyrics"\s*:\s*"') { return }
+    Pre ('https://lrclib.net/api/search?track_name=' + (E $title) + '&artist_name=' + (E $artist)); Pre (Url-Ref); Pre ('https://lrclib.net/api/search?track_name=' + (E (Clean $title)))
+    if ($yt) { Pre ('https://lrclib.net/api/search?track_name=' + (E (Clean $artist)) + '&artist_name=' + (E $title)); if ($dur -gt 0) { Pre ('https://lrclib.net/api/search?q=' + (E (Clean $title))) } }
+    if ((Norm (Clean $title)) -and (Norm $artist)) { $q = 'title=' + (E (Clean $title)) + '&artist=' + (E $artist); Pre "https://api.lrc.cx/jsonapi?$q" 8000; Pre "https://api.lrc.cx/lyrics?$q" 8000 }
+  }
   function Drop-Wrong($list) {
     $list = @($list); $wt = Norm (Clean $title); $wa = Norm $artist
     if (-not $list.Count -or -not $wt -or -not $wa) { return $list }
     $refs = @()
     try {
-      $lj = Web-Get ('https://lrclib.net/api/search?track_name=' + (E (Clean $title)) + '&artist_name=' + (E $artist)) 8000
+      $lj = Web-Get (Url-Ref) 8000
       if ($lj) { $lib.all = @(($lj | ConvertFrom-Json) | ForEach-Object { $_ }) }
       foreach ($x in $lib.all) {
         $xa = Norm $x.artistName; $t = $(if ($x.plainLyrics) { "$($x.plainLyrics)" } else { "$($x.syncedLyrics)" })
@@ -651,7 +685,8 @@ $Worker = {
   }
   function Get-Cands([string]$videoId) {
     $candidates = New-Object System.Collections.ArrayList
-    $uu = 'https://unison.betterlyrics.org/lyrics?v=' + (E $videoId) + '&song=' + (E (Clean $title)) + '&artist=' + (E $artist) + '&duration=' + [int]$dur; if ($album) { $uu += '&album=' + (E $album) }
+    Pre-Main $videoId
+    $uu = Url-Uni $videoId
     $uj = Web-Get $uu 10000
     if ($uj) { try { $ud = (ConvertFrom-Json $uj).data; $ul = ''; $rank = 7; if ("$($ud.format)" -eq 'ttml') { $ul = Ttml-Lrc "$($ud.lyrics)"; if (Has-Words $ul) { $rank = 1 } } elseif ("$($ud.format)" -eq 'lrc') { $ul = "$($ud.lyrics)"; if ("$($ud.syncType)" -eq 'richsync') { $rank = 3 } }; if ($ul.Length -ge 40) { [void]$candidates.Add(@{ rank = $rank; synced = $ul; plain = ''; src = 'Unison'; roman = $(if ("$($ud.format)" -eq 'ttml') { Ttml-Rom "$($ud.lyrics)" } else { '' }); credit = @{ videoId = $videoId; name = "$($ud.submitter.displayName)"; key = "$($ud.submitter.keyId)" } }) } } catch {} }
     foreach ($c in $candidates) { $c.key = $rankKey[[int]$c.rank] }
@@ -686,6 +721,9 @@ $Worker = {
     $syn = $rows -join "`n"
     if ($chosen.sync -eq 'None') { return @{ s = ''; r = ''; p = (@($chosen.lines | Where-Object { -not $_.instrumental -and "$($_.text)".Trim() } | ForEach-Object { "$($_.text)".Trim() }) -join "`n") } }
     @{ s = $syn; r = ($rrows -join "`n"); p = '' }
+  }
+  function Aeri-Session([string]$stateText) {
+    try { $m = [regex]::Match($stateText, '(?s)"session"\s*:\s*"((?:\\.|[^"\\])*)"'); if ($m.Success) { ConvertFrom-Json (ConvertFrom-Json ('"' + $m.Groups[1].Value + '"')) } } catch {}
   }
   # ID lagu dari antrean Aeri
   function Aeri-Id([string]$stateText) {
@@ -878,7 +916,23 @@ $Worker = {
   $yt = $mode -eq 'lyryt' -or $mode -eq 'lyraeriby'
   $browser = $mode -like 'lyraerib*' -or $mode -eq 'lyryt'
   $aeri = $mode -like 'lyraeri*'
-  $keep = $null; $ax = $false; $videoId = ''; $raw = ''
+  $keep = $null; $ax = $false; $videoId = ''; $raw = ''; $neg = $false
+  # lyraerin = menyiapkan lirik lagu berikutnya selagi lagu sekarang masih diputar. Durasinya harus diketahui, supaya
+  # yang disimpan pasti untuk rekaman yang benar; simpanan yang sudah ada tidak pernah diganti dari sini.
+  $ahead = $mode -eq 'lyraerin'
+  if ($ahead) {
+    $dur = 0.0
+    if ($inAeri) {
+      $raw = Aeri-Raw; $ss = Aeri-Session $raw; $ix = [int]$ss.index; $qq = @($ss.queue)
+      if ($ix -lt 0 -or $ix + 1 -ge $qq.Count -or (Norm $qq[$ix].title) -ne (Norm $title)) { return 'antrean belum terbaca' }
+      $nq = $qq[$ix + 1]; $title = "$($nq.title)"; $artist = (@($nq.artists | ForEach-Object { $_.name }) -join ', '); $album = "$($nq.album.name)"; $dur = [double]$nq.duration; $videoId = "$($nq.id)"
+    }
+    if (-not $title -or -not $artist) { return 'antrean belum terbaca' }
+  } elseif ($inAeri) {
+    # saat lagu berganti, Aeri masih melaporkan durasi lagu sebelumnya; durasi di antreannya selalu milik lagu ini
+    $raw = Aeri-Raw; $videoId = Aeri-Id $raw
+    if ($videoId) { $nq = @((Aeri-Session $raw).queue | Where-Object { "$($_.id)" -eq $videoId })[0]; if ([double]$nq.duration -gt 0 -and [Math]::Abs([double]$nq.duration - $dur) -gt 5) { $dur = [double]$nq.duration } }
+  }
   $file = Join-Path $CacheDir ((HashText ("$artist|$title" + $(if ($aeri) { '|aeri-v7' } else { '' }))) + '.json')
   # versi yang dipilih sendiri di menu Sinkron didahulukan, sampai lirik dicari ulang
   $pin = Join-Path $CacheDir ((HashText "$artist|$title") + '.json')
@@ -890,7 +944,14 @@ $Worker = {
     # simpanan dari versi lain lagu ini (durasinya beda) tidak dipakai
     $old = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
     $ask = 0.0; try { $ask = [double](ConvertFrom-Json $old).ask } catch {}
-    if ($ask -le 0 -or $dur -le 0 -or [Math]::Abs($ask - $dur) -le 5) {
+    $nj = $null; try { $nj = ConvertFrom-Json $old } catch {}
+    if ($nj -and $nj.nf) {
+      # sudah dicari dan memang tidak ada di semua sumber: tidak dicari lagi selama sehari
+      $neg = ([DateTime]::UtcNow - [DateTime]::new([long]$nj.nf, 'Utc')).TotalHours -lt 24 -and [Math]::Abs($ask - $dur) -le 2 -and "$($nj.pref)" -eq "$pref" -and ("$($nj.m)" -eq $mode -or ($ahead -and $nj.m -eq 'lyraeri'))
+      if ($neg -and ($browser -or $ahead)) { return $old }
+      $ask = -1.0
+    } elseif ($ahead) { return 'sudah tersimpan' }
+    if ($ask -ge 0 -and ($ask -eq 0 -or $dur -le 0 -or [Math]::Abs($ask - $dur) -le 5)) {
       # Aeri: simpanan yang dibuat sebelum Aeri punya liriknya dicocokkan dulu dengan simpanan Aeri
       # (akhiran k = lagu ini sudah disinkronkan sendiri, liriknya jangan diganti)
       $oj = $null; try { $oj = ConvertFrom-Json $old } catch {}
@@ -903,14 +964,22 @@ $Worker = {
   $res = $null
   if ($aeri) {
     # Reuse Aeri's own lyrics cache so both apps show the same provider result.
-    $raw = Aeri-Raw; $videoId = Aeri-Id $raw
-    if ($videoId) {
+    if (-not $raw) { $raw = Aeri-Raw }
+    if ($ahead -and $dur -le 0) {
+      # Apple Music: antreannya tidak memuat durasi, jadi diambil dari iTunes (lagu dan albumnya harus sama)
+      $cc = 'US'; try { $cc = [Globalization.RegionInfo]::CurrentRegion.TwoLetterISORegionName } catch {}
+      $ij = Web-Get ("https://itunes.apple.com/search?entity=song&limit=25&country=$cc&term=" + (E "$artist $(Clean $title)")) 8000
+      if ($ij) { try { foreach ($x in (ConvertFrom-Json $ij).results) { $xa = Norm $x.artistName; $wa = Norm $artist; if ((Norm $x.trackName) -eq (Norm $title) -and $xa -and ($xa.Contains($wa) -or $wa.Contains($xa)) -and (Norm $x.collectionName) -eq (Norm $album)) { $dur = [double]$x.trackTimeMillis / 1000; break } } } catch {} }
+      if ($dur -le 0) { return 'durasinya tidak diketahui' }
+    }
+    if (-not $videoId -and -not $ahead) { $videoId = Aeri-Id $raw }
+    if ($videoId -and -not $ahead) {
       $lyricCache = Join-Path $env:APPDATA 'ytm-rs\data\lyrics_cache'
       if (-not (Test-Path -LiteralPath $lyricCache)) { $lyricCache = Join-Path $env:APPDATA 'aeri\data\lyrics_cache' }
       $cacheFiles = @()
       for ($try = 0; $try -lt 7 -and -not $cacheFiles.Count; $try++) {
         if (Test-Path -LiteralPath $lyricCache) { $cacheFiles = @(Get-ChildItem -LiteralPath $lyricCache -Filter ($videoId + '-*.json.gz') -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending) }
-        if (-not $cacheFiles.Count) { if ($keep) { break }; Start-Sleep -Milliseconds 500 }
+        if (-not $cacheFiles.Count) { if ($keep -or $neg -or -not $inAeri) { break }; if ($try -eq 0) { Pre-Main $videoId }; Start-Sleep -Milliseconds 500 }
       }
       $ax = $cacheFiles.Count -gt 0
       foreach ($cacheFile in $cacheFiles) {
@@ -954,6 +1023,8 @@ $Worker = {
       if ($ax) { [IO.File]::WriteAllText($file, $out, [Text.Encoding]::UTF8) }
       return $out
     }
+    if ($neg -and -not $res) { return (@{ found = $false; vid = $videoId; ax = $ax; sig = ((Aeri-Pin $raw $videoId) + ';' + (Aeri-Order $raw)) } | ConvertTo-Json -Compress) }
+    if (-not $res) { Pre-Main $videoId }
     if (-not $videoId) {
       $body = @{ context = @{ client = @{ clientName = 'WEB_REMIX'; clientVersion = '1.20261201.01.00'; hl = 'en'; gl = 'ID' } }; query = ((Clean $title) + ' ' + $artist); params = 'EgWKAQIIAWoKEAoQCRADEAQQBQ==' } | ConvertTo-Json -Compress -Depth 5
       $videoId = Find-Id (Web-PostJson 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false' $body 12000)
@@ -964,13 +1035,14 @@ $Worker = {
         $vx = Video-Lrc "$($pick.synced)"; if ($vx) { $res = [pscustomobject]@{ roman = ''; syncedLyrics = "$($vx.syncedLyrics)"; plainLyrics = ''; instrumental = $false; duration = [double]$vx.duration; artistName = $artist; trackName = $title; src = 'LRCLIB'; credit = $null } }
       }
     }
-    if (-not $res -and $videoId) {
+    if (-not $res -or -not $res.syncedLyrics) { Pre-More }
+    if (-not $res -and $videoId -and "$(Web-Get (Url-Get))" -notmatch '"syncedLyrics"\s*:\s*"') {
       $ytPlain = Ytm-OwnLyrics $videoId
       if ($ytPlain -and $ytPlain.Length -ge 40) { $res = [pscustomobject]@{ syncedLyrics = ''; plainLyrics = $ytPlain; instrumental = $false; duration = [double]$dur; artistName = $artist; trackName = $title; src = 'YouTube Music' } }
     }
   }
   if (-not $aeri -or -not $res -or -not $res.syncedLyrics) {
-  $j = Web-Get ("https://lrclib.net/api/get?track_name=" + (E $title) + "&artist_name=" + (E $artist) + "&album_name=" + (E $album) + "&duration=" + [int]$dur)
+  $j = Web-Get (Url-Get)
   if ($j) { $gx = $j | ConvertFrom-Json; if (-not $res -or $gx.syncedLyrics) { $res = $gx } }
   if (-not $res -or (-not $res.syncedLyrics -and -not $res.instrumental)) {
     # selisih durasi yang masih dianggap rekaman yang sama; video di browser boleh lebih panjang karena pembuka/penutup
@@ -1069,7 +1141,14 @@ $Worker = {
     }
   }
   }
-  if (-not $res -or (-not $res.syncedLyrics -and -not $res.plainLyrics -and -not $res.instrumental)) { return (@{ found = $false; vid = $videoId; ax = $ax; sig = $(if ($aeri) { (Aeri-Pin $raw $videoId) + ';' + (Aeri-Order $raw) } else { '' }) } | ConvertTo-Json -Compress) }
+  if (-not $res -or (-not $res.syncedLyrics -and -not $res.plainLyrics -and -not $res.instrumental)) {
+    # diingat hanya kalau semua layanan menjawab; internet putus atau server mati tidak dianggap "tidak ada"
+    if ($aeri -and $dur -gt 0 -and -not $net.bad) {
+      $nf = @{ found = $false; nf = [DateTime]::UtcNow.Ticks; ask = [double]$dur; pref = "$pref"; m = $(if ($ahead) { 'lyraeri' } else { "$mode" }); vid = $videoId; ax = $ax; sig = ((Aeri-Pin $raw $videoId) + ';' + (Aeri-Order $raw)) }
+      [IO.File]::WriteAllText($file, ($nf | ConvertTo-Json -Compress), [Text.Encoding]::UTF8)
+    }
+    return (@{ found = $false; vid = $videoId; ax = $ax; sig = $(if ($aeri) { (Aeri-Pin $raw $videoId) + ';' + (Aeri-Order $raw) } else { '' }) } | ConvertTo-Json -Compress)
+  }
   $out = @{ found = $true; vid = $videoId; ax = $ax; pref = "$pref"; sig = $(if ($aeri) { (Aeri-Pin $raw $videoId) + ';' + (Aeri-Order $raw) } else { '' }); roman = "$($res.roman)"; synced = "$($res.syncedLyrics)"; plain = "$($res.plainLyrics)"; instrumental = [bool]$res.instrumental; source = $(if ($res.src) { "$($res.src)" } else { 'LRCLIB' }); credit = $res.credit; dur = [double]$res.duration; ar = "$($res.artistName)"; ti = "$($res.trackName)"; ask = [double]$dur }
   $out = $out | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($file, $out, [Text.Encoding]::UTF8)
@@ -1118,8 +1197,8 @@ function Start-Work($mode, [bool]$fresh, $trk = $null, $tag = $null) {
     if (-not $trk -and $script:player -eq 'yt' -and $script:ytProc -ne 'aeri') { $wm += $(if ($c.sure) { 'b' } else { 'by' }) }
     elseif (Self-Synced) { $wm += 'k' }
   }
-  [void]$ps.AddScript($Worker.ToString()).AddArgument($wm).AddArgument($c.title).AddArgument($c.artist).AddArgument($c.album).AddArgument([double]$script:dur).AddArgument($fresh).AddArgument($CacheDir).AddArgument($ArtDir).AddArgument("$($Cfg.lyrSrc)")
-  [void]$script:jobs.Add(@{ ps = $ps; h = $ps.BeginInvoke(); mode = $(if ($tag) { $tag } else { $mode }); key = $script:key; seq = $script:lyrSeq })
+  [void]$ps.AddScript($Worker.ToString()).AddArgument($wm).AddArgument($c.title).AddArgument($c.artist).AddArgument($c.album).AddArgument([double]$script:dur).AddArgument($fresh).AddArgument($CacheDir).AddArgument($ArtDir).AddArgument("$($Cfg.lyrSrc)").AddArgument([bool]($script:player -eq 'yt' -and $script:ytProc -eq 'aeri'))
+  [void]$script:jobs.Add(@{ ps = $ps; h = $ps.BeginInvoke(); mode = $(if ($tag) { $tag } else { $mode }); key = $script:key; seq = $script:lyrSeq; at = $SW.ElapsedMilliseconds })
 }
 
 # pekerja latar: huruf Latin (romanisasi) untuk baris yang sumbernya tidak punya.
@@ -1528,6 +1607,10 @@ function Check-Work {
     try { $r = $j.ps.EndInvoke($j.h); if ($r.Count) { $out = "$($r[$r.Count - 1])" } } catch { Log "Pekerja $($j.mode): $_" }
     $j.ps.Dispose()
     if ($j.mode -eq 'photos') { Set-FsPhotos $out; continue }
+    if ($j.mode -eq 'pre') {
+      if ($out -and $out.StartsWith('{')) { try { $pj = ConvertFrom-Json $out; Log "Lirik lagu berikutnya disiapkan ($([int]($SW.ElapsedMilliseconds - $j.at)) ms): $(if ($pj.found) { "$($pj.ar) - $($pj.ti), $($pj.source)" } else { 'tidak ditemukan' })" } catch {} }
+      continue
+    }
     # pencarian lirik yang sudah diganti pencarian baru (durasinya dibetulkan) tidak dipakai lagi
     if ($j.mode -eq 'lyr' -and $j.seq -ne $script:lyrSeq) { continue }
     if ($j.key -ne $script:key) { continue }
@@ -1554,6 +1637,7 @@ function Check-Work {
       if ($out -and $out -ne 'none') { try { $script:next = $out | ConvertFrom-Json } catch {} }
       Log "Antrean ($([int]($SW.ElapsedMilliseconds - $g.at)) ms): $(if ($script:next) { "$($script:next.title) - $($script:next.artist)" } else { 'tidak terbaca' })"
       if ($script:next) { Start-Work 'art' $false @{ title = "$($script:next.title)"; artist = "$($script:next.artist)"; album = "$($script:next.album)" } 'nextart' }
+      if ($script:next) { Start-Work 'lyraerin' $false @{ title = "$($script:next.title)"; artist = "$($script:next.artist)"; album = "$($script:next.album)" } 'pre' }
       Fill-Card
     }
   }
@@ -4068,6 +4152,16 @@ function Pick-Cover {
   } catch { Log "Pilih sampul: $_" }
 }
 # lirik untuk lagu yang sedang diputar: Lirik saya dulu, kalau tidak ada baru dicari online
+# Aeri: lirik lagu berikutnya disiapkan sesudah lagu berjalan 10 detik, lalu sekali lagi menjelang habis (antreannya bisa berubah)
+$script:preKey = ''; $script:preEnd = ''
+function Pre-Next {
+  if ($script:player -ne 'yt' -or $script:ytProc -ne 'aeri' -or -not $script:playing -or -not $script:cur -or $script:lyrPending) { return }
+  $p = Now-Pos; $left = $script:dur - $p
+  if ($p -ge 10 -and $script:preKey -ne $script:key) { $script:preKey = $script:key }
+  elseif ($p -ge 30 -and $left -le 25 -and $script:preEnd -ne $script:key) { $script:preEnd = $script:key }
+  else { return }
+  Start-Work 'lyraerin' $false $null 'pre'
+}
 function Start-Lyr([bool]$fresh) {
   $script:lyrAtDur = [double]$script:dur; $script:lyrChk = $false
   $script:lyrFile = ''; Load-Off ''
@@ -7608,7 +7702,7 @@ $Timer.Add_Tick({
     Mirror-Task
     Mirror-Second
     if ($script:n % 50 -eq 27) { Watch-Mon }
-    if ($script:n % 50 -eq 39) { Watch-AeriLyr }
+    if ($script:n % 50 -eq 39) { Watch-AeriLyr; Pre-Next }
     if ($script:n % 3 -eq 0) { Update-SyncBar }
   } catch { Log "Tick: $_ @ $($_.InvocationInfo.ScriptLineNumber)" }
 })

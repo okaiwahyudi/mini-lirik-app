@@ -1,7 +1,7 @@
 ﻿; Installer Mini Lirik (Inno Setup). Buat ulang setup.exe dengan: buat-setup.ps1
 ; Dipasang per pengguna (tanpa hak admin) ke %LOCALAPPDATA%\Programs\Mini Lirik.
 
-#define AppVer "1.6.1"
+#define AppVer "1.6.2"
 
 [Setup]
 AppId={{6E1F3C52-8B4A-4C7E-9F1D-2A7B5C3E9D41}
