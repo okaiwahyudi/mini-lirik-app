@@ -18,7 +18,7 @@ $StartLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Mini Lirik.lnk'
 $ExePath  = Join-Path $Root 'MiniLirik.exe'
 $IcoPath  = Join-Path $Root 'mini-lirik.ico'
 # versi aplikasi (diubah oleh installer\buat-update.ps1) dan link file update bawaan
-$AppVersion = '1.6.0'
+$AppVersion = '1.6.1'
 # edisi: 'pribadi' atau 'umum'. Edisi umum dibuat oleh installer\buat-edisi-umum.ps1 dan mengambil
 # versi baru dari GitHub ($UpdGit); lirik di kedua edisi diambil dari folder Drive ($UpdUrlDefault).
 $Edisi = 'umum'
@@ -1078,7 +1078,7 @@ $Worker = {
 $script:jobs = New-Object System.Collections.ArrayList
 $script:lyrSeq = 0; $script:lyrRe = 0
 # lagu ini sudah disinkronkan sendiri (geseran atau tanda baris)
-function Self-Synced { foreach ($q in "$($script:player):$($script:key)", $script:key) { if ($Cfg.off.ContainsKey($q) -or $Cfg.anc.ContainsKey($q)) { return $true } }; $false }
+function Self-Synced { foreach ($q in (Off-Key), (Off-SongKey), "$($script:player):$($script:key)", $script:key) { if ($Cfg.off.ContainsKey($q) -or $Cfg.anc.ContainsKey($q)) { return $true } }; $false }
 # Aeri sering baru menyimpan liriknya sesudah lagu berjalan. Begitu ada, lirik di sini disamakan (sekali per lagu).
 $script:axVid = ''; $script:axKey = ''
 $script:axNow = ''; $script:axSig = ''; $script:axRon = $null
@@ -2401,6 +2401,26 @@ function Line-Time([int]$i) {
 # geseran dan patokan lirik disimpan per pemutar ("yt:Artis|Judul"), karena video YouTube sering beda
 # waktunya dengan versi Apple Music/Spotify. Catatan lama tanpa awalan pemutar tetap dipakai kalau belum ada yang baru.
 function Song-Key { if ($script:player -and $script:key) { "$($script:player):$($script:key)" } else { "$($script:key)" } }
+# Geseran dicatat per file untuk Lirik saya, dan per versi (durasi) untuk video YouTube, supaya versi studio dan live
+# yang artis|judulnya sama tidak saling menimpa. Catatan lama (tanpa durasi) tetap dibaca sebagai cadangan.
+$script:lyrFile = ''
+function Off-SongKey {
+  $pk = Song-Key
+  if ($script:player -ne 'yt' -or -not $script:key -or $script:dur -le 0) { return $pk }
+  $d = [int][Math]::Round([double]$script:dur)
+  foreach ($x in 0, -1, 1, -2, 2) { if ($Cfg.off.ContainsKey("$pk@$($d + $x)")) { return "$pk@$($d + $x)" } }
+  "$pk@$d"
+}
+function Off-Key { if ($script:lyrFile -and ('Lirik saya', 'pratinjau editor') -contains "$($script:src)") { "lrc:$($script:lyrFile)" } else { Off-SongKey } }
+# $txt = isi file Lirik saya. Tanda [mlgeser:0] = geseran sudah termasuk di waktu barisnya, jadi catatan lama lagu itu tidak dipakai.
+function Load-Off([string]$txt) {
+  $ok = Off-Key; $v = 0.0
+  if ($Cfg.off.ContainsKey($ok)) { $v = [double]$Cfg.off[$ok] }
+  elseif (-not ($txt -and $txt -match '(?im)^\s*\[mlgeser:')) {
+    foreach ($q in (Off-SongKey), (Song-Key), "$($script:key)") { if ($q -and $Cfg.off.ContainsKey($q)) { $v = [double]$Cfg.off[$q]; break } }
+  }
+  $script:off = $v
+}
 function Anc-Str {
   $pk = Song-Key
   if ($pk -and $Cfg.anc.ContainsKey($pk)) { return "$($Cfg.anc[$pk])" }
@@ -2646,7 +2666,9 @@ function Apply-LyricsJson($json) {
     if ($L) {
       if ($j.roman) { Rom-Attach $L "$($j.roman)" }
       if ($script:player -eq 'yt' -and $j.ar -and $script:cur -and -not $script:cur.sure -and (Norm-Name $j.ar) -ne (Norm-Name $script:cur.artist)) { YT-Fix "$($j.ar)" "$($j.ti)" }
-    $script:lyr = $L; $script:src = $j.source; $script:lyrCredit = $j.credit; Render-Lyrics; return
+    $script:lyr = $L; $script:src = $j.source; $script:lyrCredit = $j.credit
+    if ($script:lyrFile) { $script:lyrFile = ''; Load-Off '' }
+    Render-Lyrics; return
     }
   }
   if ($j.found -and $j.instrumental) { Set-Message 'Instrumental, tanpa lirik'; return }
@@ -3461,8 +3483,7 @@ function Set-Idle([string]$t, [string]$s) {
 function New-Track($t, $k) {
   $prev = $script:cur
   $script:key = $k; $script:cur = $t; $script:segKey = ''
-  $pk = "$($script:player):$k"
-  $script:off = if ($Cfg.off.ContainsKey($pk)) { [double]$Cfg.off[$pk] } elseif ($Cfg.off.ContainsKey($k)) { [double]$Cfg.off[$k] } else { 0.0 }
+  $script:lyrFile = ''; Load-Off ''
   # video YouTube sering punya pembuka sebelum lagunya mulai: diukur dari suara browser saat video diputar dari awal
   $script:autoOff = 0.0; $script:lyrDur = 0.0; $script:ytOn = $null; $script:myPemb = $false
   if ($script:player -eq 'yt') {
@@ -3757,9 +3778,10 @@ function Off-Text { 'Geser lirik: ' + ('{0}{1:0.00} d' -f $(if ($script:off -gt 
 function Set-Off([double]$v) {
   $script:off = [Math]::Round($v, 2)
   if ($script:key) {
-    $pk = Song-Key
+    $pk = Off-Key
     # nol disimpan juga kalau masih ada catatan lama, supaya catatan lama tidak terpakai lagi
-    if ([Math]::Abs($script:off) -lt 0.001 -and -not $Cfg.off.ContainsKey($script:key)) { [void]$Cfg.off.Remove($pk) } else { $Cfg.off[$pk] = $script:off }
+    $old = @((Off-SongKey), (Song-Key), "$($script:key)") | Where-Object { $_ -ne $pk -and $Cfg.off.ContainsKey($_) }
+    if ([Math]::Abs($script:off) -lt 0.001 -and -not $old) { [void]$Cfg.off.Remove($pk) } else { $Cfg.off[$pk] = $script:off }
     $script:dirty = $true
   }
   $MOff.Header = Off-Text; Sync $true; Update-SyncBar
@@ -3817,8 +3839,8 @@ function Load-Lrc {
   $L = Parse-Lyrics $text
   if (-not $L) { return }
   if (-not $L.synced) { $script:lyr = $L; $script:src = 'file kamu'; Render-Lyrics; Open-Editor; return }
-  try { [void](My-Save $s $text) } catch { Log "Lirik saya: $_" }
-  $script:lyrDur = 0.0; $script:lyr = $L; $script:src = 'Lirik saya'; Render-Lyrics
+  $f0 = ''; try { $f0 = My-Save $s $text } catch { Log "Lirik saya: $_" }
+  $script:lyrDur = 0.0; $script:lyr = $L; $script:src = 'Lirik saya'; $script:lyrFile = "$f0"; Load-Off $text; Render-Lyrics
 }
 # ---------- Lirik saya: lirik buatan sendiri, disimpan di %APPDATA%\Mini Lirik\Lirik saya ----------
 # didahulukan dari lirik online, tidak tertimpa "Cari ulang lirik", tetap ada saat Mini Lirik diperbarui atau dihapus
@@ -4001,6 +4023,7 @@ function My-Delete($s) {
   if (-not $p) { return }
   $file = Split-Path $p -Leaf
   Remove-Item -LiteralPath $p -ErrorAction SilentlyContinue
+  if ($Cfg.off.ContainsKey("lrc:$file")) { $Cfg.off.Remove("lrc:$file"); $script:dirty = $true }
   $ix = My-Index; $h = @{}
   foreach ($k in $ix.Keys) { $fl = @("$($ix[$k])" -split '\|' | Where-Object { $_ -and $_ -ne $file }); if ($fl.Count) { $h[$k] = $fl -join '|' } }
   [IO.File]::WriteAllText((Join-Path $MyDir 'indeks.json'), ($h | ConvertTo-Json -Depth 2), (New-Object Text.UTF8Encoding $false))
@@ -4047,6 +4070,7 @@ function Pick-Cover {
 # lirik untuk lagu yang sedang diputar: Lirik saya dulu, kalau tidak ada baru dicari online
 function Start-Lyr([bool]$fresh) {
   $script:lyrAtDur = [double]$script:dur; $script:lyrChk = $false
+  $script:lyrFile = ''; Load-Off ''
   # geseran pembuka dari Lirik saya sebelumnya dilepas dulu (versi lain lagu yang sama bisa beda pembukanya)
   if ($script:myPemb) { $script:myPemb = $false; $script:autoOff = $(if ($script:ytOnMem.ContainsKey($script:key)) { [double]$script:ytOnMem[$script:key] } else { 0.0 }) }
   $p = My-Title (Song-Now)
@@ -4061,7 +4085,7 @@ function Start-Lyr([bool]$fresh) {
           $script:ytOn = $null; $script:myPemb = $true
           Log ("Lirik saya: geseran pembuka {0:0.0} d sesuai saat disinkronkan: {1}" -f $script:autoOff, $script:key)
         }
-        $script:lyrDur = 0.0; $script:lyr = $L; $script:src = 'Lirik saya'; Render-Lyrics; return
+        $script:lyrDur = 0.0; $script:lyr = $L; $script:src = 'Lirik saya'; $script:lyrFile = (Split-Path $p -Leaf); Load-Off $txt; Render-Lyrics; return
       }
     } catch { Log "Lirik saya: $_" }
   }
@@ -4216,10 +4240,20 @@ function Ed-ToText {
   }
   ($out -join "`r`n")
 }
-function Ed-Lrc {
-  $s = $script:Ed.song
+# lagu di editor masih yang diputar? Judul mentah ikut dicek: studio dan live bisa punya artis|judul yang sama
+function Ed-Live { $script:Ed -and $script:cur -and $script:key -eq $script:Ed.song.key -and "$($script:cur.raw)" -eq "$($script:Ed.raw)" }
+# geseran dan pembuka yang berlaku untuk waktu di editor; nilai terakhir diingat kalau lagunya sudah berganti
+function Ed-Off {
+  $E = $script:Ed
+  if (Ed-Live) { $E.off = [double]$script:off; $E.pemb = $(if ($script:player -eq 'yt') { [double]$script:autoOff } else { $null }) }
+  [double]$E.off
+}
+# Waktu di editor diukur dengan geseran lagu yang sedang aktif. File harus benar juga di PC lain dan di TV, jadi geserannya
+# dimasukkan ke waktu baris dan ditandai [mlgeser:0]. -Raw = apa adanya, untuk pratinjau (geserannya masih aktif).
+function Ed-Lrc([switch]$Raw) {
+  $s = $script:Ed.song; $sh = Ed-Off; if ($Raw) { $sh = 0.0 }
   # durasi diambil saat menyimpan (saat editor dibuka, browser kadang masih melaporkan durasi video sebelumnya)
-  if ($script:key -eq $s.key -and $script:dur -gt 0) { $s.dur = [double]$script:dur }
+  if ((Ed-Live) -and $script:dur -gt 0) { $s.dur = [double]$script:dur }
   $sb = New-Object System.Text.StringBuilder
   if ($s.artist) { [void]$sb.Append("[ar:$($s.artist)]`r`n") }
   [void]$sb.Append("[ti:$($s.title)]`r`n")
@@ -4227,8 +4261,9 @@ function Ed-Lrc {
   if ($s.dur -gt 0) { [void]$sb.Append("[length:$(Fmt $s.dur)]`r`n") }
   [void]$sb.Append("[re:Mini Lirik]`r`n")
   # lirik yang disinkronkan di video YouTube: geseran pembuka saat itu ikut dicatat, supaya saat diputar lagi waktunya sama persis
-  if ($script:player -eq 'yt' -and $script:key -eq $s.key) { [void]$sb.Append(('[mlpembuka:{0}]' -f ([double]$script:autoOff).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)) + "`r`n") }
-  foreach ($r in @($script:Ed.rows | Where-Object { $_.t -ge 0 } | Sort-Object { $_.t })) { [void]$sb.Append('[' + (Ed-T $r.t) + ']' + $r.text + "`r`n") }
+  if ($null -ne $script:Ed.pemb) { [void]$sb.Append(('[mlpembuka:{0}]' -f ([double]$script:Ed.pemb).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)) + "`r`n") }
+  if (-not $Raw) { [void]$sb.Append("[mlgeser:0]`r`n") }
+  foreach ($r in @($script:Ed.rows | Where-Object { $_.t -ge 0 } | Sort-Object { $_.t })) { [void]$sb.Append('[' + (Ed-T ([Math]::Max(0.0, [Math]::Round($r.t - $sh, 2)))) + ']' + $r.text + "`r`n") }
   $sb.ToString()
 }
 function Ed-Rebuild {
@@ -4348,7 +4383,7 @@ function Ed-Page([string]$p) {
   }
 }
 function Ed-Apply([string]$lrc, [string]$src) {
-  if ($script:key -ne $script:Ed.song.key) { return }
+  if (-not (Ed-Live)) { return }
   $L = Parse-Lyrics $lrc
   if ($L) { $script:lyrDur = 0.0; $script:lyr = $L; $script:src = $src; $script:lyrCredit = $null; Render-Lyrics }
 }
@@ -4360,7 +4395,19 @@ function Ed-Save {
   if ($miss -and [System.Windows.MessageBox]::Show($w, "$miss baris belum diberi waktu dan tidak ikut disimpan. Tetap simpan?", 'Lirik saya', 'YesNo', 'Question') -ne 'Yes') { return }
   $lrc = Ed-Lrc
   try { $file = My-Save $E.song $lrc } catch { [void][System.Windows.MessageBox]::Show($w, "Gagal menyimpan: $_", 'Lirik saya', 'OK', 'Error'); return }
+  $sh = [double]$E.off
+  if ([Math]::Abs($sh) -ge 0.001) {
+    # waktu di file sudah termasuk geseran: waktu di editor disamakan, lalu geserannya dinolkan untuk file ini
+    foreach ($r in $E.rows) { if ($r.t -ge 0) { $r.t = [Math]::Max(0.0, [Math]::Round($r.t - $sh, 2)); if ($r.tb) { Ed-RowT $r } } }
+    foreach ($u in $E.undo) {
+      if ($u.ContainsKey('all')) { $u.all = @($u.all | ForEach-Object { if ($_ -ge 0) { [Math]::Max(0.0, $_ - $sh) } else { $_ } }) }
+      elseif ($u.t -ge 0) { $u.t = [Math]::Max(0.0, $u.t - $sh) }
+    }
+    Log ("Lirik saya: geseran {0:0.00} d dimasukkan ke waktu baris: {1}" -f $sh, $file)
+  }
+  $E.off = 0.0
   $E.dirty = $false; Ed-Apply $lrc 'Lirik saya'
+  if (Ed-Live) { $script:lyrFile = "$file"; Set-Off 0 }
   $E.c.EdDel.Visibility = 'Visible'
   $E.c.EdInfo.Text = "Tersimpan di Lirik saya: $file"
 }
@@ -4377,7 +4424,7 @@ function Open-Editor {
   if (Test-Path $IcoPath) { try { $w.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $IcoPath)) } catch {} }
   $c = @{}
   foreach ($n in 'EdSong','EdInfo','EdPos','EdTabT','EdTabS','EdText','EdList','EdWarn','EdHelp','EdBtnT','EdBtnS','EdTake','EdImport','EdNext','EdBack5','EdPlay','EdTap','EdUndo','EdReset','EdPrev','EdExport','EdDel','EdSave') { $c[$n] = $w.FindName($n) }
-  $script:Ed = @{ acc = (Brush '#FFFF5A70'); play = -1; hold = 0; lastTap = -1; lastTapMs = 0; fg = (Brush $pal.FG); win = $w; c = $c; song = $s; rows = (New-Object System.Collections.ArrayList); undo = (New-Object System.Collections.ArrayList); sel = 0; page = ''; dirty = $false; selBusy = $false; dark = $dark }
+  $script:Ed = @{ acc = (Brush '#FFFF5A70'); play = -1; hold = 0; lastTap = -1; lastTapMs = 0; fg = (Brush $pal.FG); win = $w; c = $c; song = $s; raw = "$($script:cur.raw)"; off = [double]$script:off; pemb = $null; rows = (New-Object System.Collections.ArrayList); undo = (New-Object System.Collections.ArrayList); sel = 0; page = ''; dirty = $false; selBusy = $false; dark = $dark }
   $c.EdSong.Text = $(if ($s.artist) { "$($s.artist) - $($s.title)" } else { $s.title })
   $mine = My-Find $s
   $c.EdInfo.Text = $(if ($mine) { "Dari Lirik saya: $(Split-Path $mine -Leaf)" } elseif ($script:lyr) { "Lirik sekarang dari $($script:src). Hasil editan disimpan di Lirik saya." } else { 'Lirik belum ada. Tempel liriknya, lalu sinkronkan.' })
@@ -4405,7 +4452,7 @@ function Open-Editor {
   $c.EdTap.Add_Click({ Ed-Tap; [void]$script:Ed.c.EdList.Focus() })
   $c.EdUndo.Add_Click({ Ed-Undo })
   $c.EdReset.Add_Click({ Ed-Reset })
-  $c.EdPrev.Add_Click({ Ed-Apply (Ed-Lrc) 'pratinjau editor' })
+  $c.EdPrev.Add_Click({ Ed-Apply (Ed-Lrc -Raw) 'pratinjau editor' })
   $c.EdSave.Add_Click({ Ed-Save })
   $c.EdExport.Add_Click({
     $s0 = $script:Ed.song
@@ -4440,7 +4487,7 @@ function Open-Editor {
     }
   })
   $tm = New-Object System.Windows.Threading.DispatcherTimer; $tm.Interval = [TimeSpan]::FromMilliseconds(100)
-  $tm.Add_Tick({ $ed = $script:Ed; if (-not $ed) { return }; $ed.c.EdPos.Text = Ed-T ([Math]::Max(0.0, (Now-Pos) + (Lyr-Off))); $ed.c.EdWarn.Visibility = $(if ($script:key -ne $ed.song.key) { 'Visible' } else { 'Collapsed' }); Ed-Follow })
+  $tm.Add_Tick({ $ed = $script:Ed; if (-not $ed) { return }; $ed.c.EdPos.Text = Ed-T ([Math]::Max(0.0, (Now-Pos) + (Lyr-Off))); $ed.c.EdWarn.Visibility = $(if (-not (Ed-Live)) { 'Visible' } else { 'Collapsed' }); [void](Ed-Off); Ed-Follow })
   $script:Ed.tm = $tm; $tm.Start()
   $w.Add_Closing({
     param($s0, $e)
